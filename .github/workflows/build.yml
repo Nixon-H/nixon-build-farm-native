@@ -1,0 +1,938 @@
+name: Nixon Native Build
+on:
+  workflow_dispatch:
+jobs:
+  build-farm:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            suffix: .pyd
+            prep_cmd: pip install --require-hashes -r requirements-farm.lock
+            build_cmd: python setup_remote.py
+          - os: ubuntu-22.04
+            suffix: .so
+            prep_cmd: pip install --require-hashes -r requirements-farm.lock
+            build_cmd: python setup_remote.py
+          - os: macos-latest
+            suffix: .dylib
+            prep_cmd: pip install --require-hashes -r requirements-farm.lock
+            build_cmd: python setup_remote.py
+    steps:
+      - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26  # pinned immutable; original actions/checkout@v3
+      - name: Setup Python
+        uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c  # pinned immutable; original actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      - name: Create Setup Script
+        shell: bash
+        run: |
+          cat <<'EOF' > setup_remote.py
+          # -*- coding: utf-8 -*-
+          import os, sys, hashlib, secrets
+          import time as _time
+          import platform as _platform
+          sys.path.insert(0, os.getcwd())
+          # UTF-8 EVERYWHERE (measured 2026-11-20 on the farm runners). With
+          # --transforms + unicode_ids the payload carries non-ASCII identifiers, and
+          # Cython's C emission went through a latin-1 stream on the runner:
+          #
+          #   UnicodeEncodeError: 'latin-1' codec can't encode characters in
+          #   position 124044-124049: ordinal not in range(256)
+          #
+          # Locally this never happened because the host locale is UTF-8 and Cython's
+          # generated C mangles identifiers to ASCII; on ubuntu-latest/macos-latest the
+          # locale is C.UTF-8 but the PYTHONIOENCODING fallback differs per runner.
+          # Pin both here, before anything else touches the filesystem, so the
+          # transform, Cython and setuptools all read and write UTF-8.
+          os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+          os.environ.setdefault("PYTHONUTF8", "1")
+          os.environ.setdefault("LC_ALL", "C.UTF-8")
+          os.environ.setdefault("LANG", "C.UTF-8")
+          # 1. Cython: payload.py -> payload.c (transpile only)
+          from Cython.Build import cythonize
+          from setuptools import Extension
+          cythonize([Extension("payload", ["payload.py"])], language_level=3)
+          
+          # PE LOAD CONFIG (review s3, measured 2026-11-19). A Windows link with
+          # /GUARD:CF (or -guard:cf) sets DllCharacteristics bit 0x4000 but, without a
+          # `_load_config_used` symbol, warns
+          #
+          #     warning: Control Flow Guard is enabled but '_load_config_used' is missing
+          #
+          # and emits an EMPTY load-config directory, so Windows has nothing to enforce
+          # and the bit is a declaration. `native/pe_load_config.c` supplies the
+          # structure; adding it to the extension's sources makes the linker emit
+          # IMAGE_LOAD_CONFIG_DIRECTORY64 with GuardFlags set.
+          #
+          # Measured: with the file, load config = 288 bytes and GuardFlags = 0x100
+          # (CF_INSTRUMENTED). Without it, empty. The runner's attestation records
+          # `hardening_verdict`, and native_harden.check distinguishes:
+          #   bit only                      -> inert: ['cfg']                 (FAILS)
+          #   bit + config, no func table   -> partial: ['cfg_no_function_table']
+          #   bit + config + func table     -> full CFG
+          #
+          # If the file is absent the build still proceeds: a runner without it gets the
+          # inert case, which is REPORTED rather than silently accepted.
+          #
+          # The runner receives this file at the REPO ROOT under its basename (see
+          # FARM_DRIVER_DATA in obfuscator/core/utils.py), so the path here is relative to
+          # the working directory, not to the package.
+          _plc_src = "pe_load_config.c"
+          _extra_sources = []
+          # UNDER REAL MSVC, DO NOT SHIP A HAND-WRITTEN LOAD CONFIG (measured
+          # 2026-11-20). `_load_config_used` is what lets a clang-cl/lld-link build set
+          # CF_INSTRUMENTED in the first place. But it is ALSO what blocks
+          # CF_FUNCTION_TABLE_PRESENT: the linker only fills GuardCFFunctionTable /
+          # GuardCFFunctionCount / GuardFlags when IT emits the structure, and it only
+          # does that when the CRT's guard symbols (__guard_fids_table,
+          # __guard_check_icall_fptr) are linked and no user structure shadows them.
+          #
+          # Real cl.exe links libcmt, which defines those symbols. So on a genuine MSVC
+          # build the correct thing is to supply NO `_load_config_used` and let the CRT
+          # provide the complete structure with the function table. Our file stays for
+          # the clang-cl/mingw case, where nothing else would emit one.
+          #
+          # The driver decides from the same CC detection the flag selection uses.
+          _use_plc = (os.environ.get("NIXON_MSVC_LOAD_CONFIG", "0") == "1")
+          if _platform.system().lower().startswith("win") and os.path.isfile(_plc_src) and _use_plc:
+              _extra_sources = [_plc_src]
+              print("PE load-config: including hand-written", _plc_src)
+          elif _platform.system().lower().startswith("win"):
+              print("PE load-config: omitted (letting the CRT emit the full structure)")
+          else:
+              print("PE load-config: not present or not applicable on this runner")
+          # 2. The C transform layer, same as the local native build.
+          # SEED SEPARATION (review s5, 2026-11-18): this used to be
+          # sha256(payload bytes), which is REPRODUCIBLE -- fine for a rebuild of the
+          # same target, but it meant all three OS runners drew IDENTICAL transform
+          # choices, so one analysis of the linux blob predicted the windows and mac
+          # layouts. A reproducible seed and an anti-correlation seed are different
+          # requirements and are now derived separately:
+          #   * _repro_seed  -> logged, stable for the same payload (audit trail);
+          #   * _divers_seed -> the transform seed, salted with per-runner entropy so
+          #                      each platform gets its own polymorphic sequence.
+          # Matrix builds are separate machines, so os.urandom differs per runner and
+          # the three blobs no longer share a structure. Set NIXON_REPRODUCIBLE=1 to
+          # pin the old behaviour when bit-identical rebuilds are wanted.
+          import c_transform, os as _os
+          _payload_bytes = open("payload.py", "rb").read()
+          _repro_seed = hashlib.sha256(_payload_bytes).digest()
+          print("repro seed:", _repro_seed.hex())
+          if _os.environ.get("NIXON_REPRODUCIBLE"):
+              _divers_seed = _repro_seed
+              print("C transform seed: REPRODUCIBLE (NIXON_REPRODUCIBLE=1)")
+          else:
+              # os.uname() IS POSIX-ONLY (measured 2026-11-20). The Windows runner died
+              # here with "module 'os' has no attribute 'uname'", which is why the farm
+              # could never produce a windows .pyd: every Windows job failed before the
+              # compile step, not at it. platform.machine() is portable and gives the
+              # same per-architecture salt this line wants.
+              try:
+                  import platform as _plat
+                  _machine = (_plat.machine() or "unknown").encode()
+              except Exception:
+                  _machine = b"unknown"
+              _divers_seed = hashlib.sha256(
+                  _repro_seed + _os.urandom(32) + _machine
+              ).digest()
+              print("C transform seed: DIVERSIFIED", _divers_seed.hex()[:16])
+          _res = c_transform.transform_file("payload.c", _divers_seed)
+          print("C transform:", _res.transforms_applied)
+          # Strip the Cython metadata comment block before compiling. It is pure
+          # metadata (JSON inside a C comment) and MSVC rejected it as code --
+          # C2449 "found an open brace at file scope" on line 7 and C4138
+          # "comment terminator found outside of comment" on line 37. gcc and clang
+          # accept it; MSVC does not; nothing needs it to compile.
+          try:
+              _txt = open("payload.c", encoding="utf-8", errors="replace").read()
+              _a = _txt.find("/* BEGIN: Cython Metadata")
+              _b = _txt.find("END: Cython Metadata */")
+              if _a >= 0 and _b > _a:
+                  _end = _b + len("END: Cython Metadata */")
+                  with open("payload.c", "w", encoding="utf-8") as _mw:
+                      _mw.write(_txt[:_a] + _txt[_end:])
+                  print("stripped Cython metadata block (MSVC compatibility)")
+          except Exception as _strip_exc:
+              print("metadata strip skipped:", _strip_exc)
+          # 3. Compile the TRANSFORMED C into the per-OS native blob.
+          # PLATFORM HARDENING (review s3). The review's own constraint is "don't blindly
+          # enable every flag -- verify the resulting binary with platform-native
+          # inspection tools". So the flags below are emitted AND the object they produce
+          # is parsed afterwards (step 5): a flag the toolchain ignored shows up as
+          # applied:false in the attestation instead of as a reassuring log line.
+          #
+          # windows: /DYNAMICBASE (ASLR), /NXCOMPAT (DEP), /GUARD:CF (CFG),
+          #          /CETCOMPAT (CET where supported), /HIGHENTROPYVA, /GS.
+          #          These are MSVC names and ONLY MSVC accepts them. Measured on
+          #          2026-11-19 with x86_64-w64-mingw32-gcc 14.2 (a real object, not a
+          #          guess):
+          #              gcc: error: unrecognized command-line option '-NXCOMPAT'
+          #          so an earlier "-" + MSVC-name list made the mingw build FAIL to
+          #          compile -- hardening that breaks the build is not hardening. mingw
+          #          therefore gets the --dynamicbase/--nxcompat/--high-entropy-va link
+          #          flags it does implement. It has no Control Flow Guard (GNU ld 2.44
+          #          has no such option; lld-link only), so CFG is reported as
+          #          `unavailable` for that toolchain instead of being demanded.
+          # macOS:   -fPIE -pie (MH_PIE), -fstack-protector-strong, and a version-min so
+          #          Hardened Runtime is available. Hardened Runtime and library
+          #          validation live in the CODE SIGNATURE, not the compiler flags, so
+          #          they are only present if the operator signs; the attestation reports
+          #          what the signature actually says.
+          import sys as _hsys
+          _extra_cc = []
+          _extra_ld = []
+          _toolchain = ""
+          if _hsys.platform.startswith("win"):
+              # WHICH COMPILER IS THIS, REALLY? (measured 2026-11-20 on the Windows
+              # runner.) The check used to be "VSCMD_ARG_TGT_ARCH is set" -- which is
+              # true only inside a Developer Command Prompt. GitHub's windows-latest
+              # runner does NOT set it; setuptools finds MSVC through vswhere instead.
+              # So the driver took the MINGW branch and passed gcc flags to cl.exe:
+              #
+              #   cl : Command line warning D9002 : ignoring unknown option
+              #        '-fstack-protector-strong'
+              #
+              # which is wasteful and, on a stricter CL, fatal. Distutils records the
+              # compiler it will actually use in CC; trust that instead, and fall back to
+              # the environment when it is absent.
+              _cc_hint = ""
+              try:
+                  import distutils.sysconfig as _dsc
+                  _cc_hint = (_dsc.get_config_var("CC") or "").strip().lower()
+              except Exception:
+                  _cc_hint = ""
+              if not _cc_hint:
+                  _cc_hint = (_os.environ.get("CC") or "").strip().lower()
+              # BASENAME WITHOUT A LITERAL BACKSLASH OR A SPLIT (measured 2026-11-20,
+              # second attempt). The driver is embedded in an f-string, so a backslash
+              # escape is consumed at render time: `split("\")` reached the runner as
+              # `split("")` -- an unterminated string literal -- and every job died at
+              # import. Avoid both the escape and a split: take the last path component
+              # with rsplit on each separator that is written as a character, and strip
+              # the .exe suffix with replace, which needs no escaping at all.
+              _tail = _cc_hint
+              for _sep in ("/", chr(92)):
+                  if _sep in _tail:
+                      _tail = _tail.rsplit(_sep, 1)[-1]
+              _base = _tail.replace(".exe", "").strip()
+              # MSVC IS THE DEFAULT ON WINDOWS (measured 2026-11-21, run 44851032002).
+              # The detection above still mis-labelled the windows-latest job as gcc:
+              # Windows CPython records NO CC in sysconfig at all (get_config_var("CC")
+              # is None there, unlike Linux), VSCMD_ARG_TGT_ARCH is unset outside a
+              # Developer Command Prompt, and the job sets no CC. Every guard fell
+              # through, _msvc went False, and the driver shipped GCC FLAGS TO MSVC:
+              #
+              #   cl    : warning D9002 : ignoring unknown option
+              #           '-fstack-protector-strong'
+              #   LINK  : warning LNK4044: unrecognized option '/Wl,--dynamicbase'
+              #           (and --high-entropy-va, --nxcompat)
+              #
+              # /GUARD:CF was therefore never on the link line, the .pyd shipped with
+              # GuardFlags 0x100 and no function table, and the new CFG gate did not
+              # fire -- correctly, because the toolchain LABEL was "gcc" while the
+              # actual linker was MSVC link.exe 14.52.37025. Two wrongs made a right
+              # label for three runs.
+              #
+              # The inference that matches what setuptools actually does on this
+              # platform: on Windows the extension is built by MSVC unless the operator
+              # EXPLICITLY named a GNU toolchain (CC=gcc / mingw / clang). Defaulting to
+              # the linker the runner image provably uses (the log names link.exe) is
+              # the same "trust what will actually run" rule the CC read was meant to
+              # implement.
+              _gnu_on_windows = any(_g in _base for _g in ("gcc", "mingw", "clang", "g++"))
+              _msvc = (not _gnu_on_windows) or _base == "cl" or (
+                  bool(_os.environ.get("VSCMD_ARG_TGT_ARCH")) or (
+                      _cc_hint.startswith("cl ") and not _cc_hint.startswith("clang")))
+              if _msvc:
+                  _toolchain = "msvc"
+                  # COMPILE-ONLY FLAGS (measured 2026-11-21, run 44851987321). The
+                  # previous list carried /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT
+                  # /HIGHENTROPYVA as compile args, and cl.exe rejected the first run
+                  # that actually reached it:
+                  #
+                  #   cl : Command line error D8021 : invalid numeric argument
+                  #        '/HIGHENTROPYVA'
+                  #
+                  # Those are LINKER options: /GS (stack buffers) and the /wd silencers
+                  # are compile-side; /guard:cf IS valid at compile time but belongs
+                  # there in its lowercase compile spelling (the linker spelling
+                  # /GUARD:CF stays in _extra_ld below). ASLR/DEP/CFG-table/CET are set
+                  # by link.exe, which is where they now travel.
+                  _extra_cc = ["/GS", "/wd4244", "/wd4127", "/guard:cf"]
+                  # THE LINKER FLAG GOES IN extra_link_args (measured 2026-11-21).
+                  #
+                  # Two earlier attempts were recorded as failures: os.environ["LDFLAGS"]
+                  # and extra_link_args, with the job log showing a link line that carried
+                  # /DLL and no /GUARD:CF. Reading the INSTALLED toolchain rather than
+                  # guessing a third time:
+                  #
+                  #   setuptools/_distutils/compilers/C/msvc.py:link() builds
+                  #       ld_args = ldflags + lib_opts + export_opts + objects + /OUT:
+                  #   then does
+                  #       if extra_postargs: ld_args.extend(extra_postargs)
+                  #
+                  #   and build_ext.build_extension() passes
+                  #       extra_postargs = ext.extra_link_args or []
+                  #
+                  # So extra_link_args IS forwarded verbatim to link.exe. What is NOT
+                  # read is LDFLAGS: the MSVC compiler class never mentions that variable
+                  # (no hits for it in msvc.py), so the environment route could never
+                  # have worked on this toolchain -- the flag was set and silently
+                  # discarded.
+                  #
+                  # The extra_link_args attempt then failed for a simpler reason: this
+                  # branch hard-coded _extra_ld = [], so the list was already empty by
+                  # the time Extension() received it.
+                  #
+                  # LINK-SIDE HARDENING, ON THE LINK LINE (measured 2026-11-21).
+                  # /GUARD:CF is what makes link.exe reserve the guard function table
+                  # and set CF_FUNCTION_TABLE_PRESENT (0x400); /DYNAMICBASE /NXCOMPAT
+                  # /HIGHENTROPYVA are ASLR/DEP/HEASLR; /CETCOMPAT requests CET. The
+                  # LDFLAGS write stays only for any subprocess that re-reads it -- the
+                  # compiler class itself never consults it.
+                  _os.environ["LDFLAGS"] = ("/GUARD:CF /DYNAMICBASE /NXCOMPAT "
+                                            "/CETCOMPAT /HIGHENTROPYVA")
+                  _extra_ld = ["/GUARD:CF", "/DYNAMICBASE", "/NXCOMPAT",
+                               "/CETCOMPAT", "/HIGHENTROPYVA"]
+              else:
+                  _toolchain = "gcc"
+                  _extra_cc = ["-fstack-protector-strong"]
+                  _extra_ld = ["-Wl,--dynamicbase", "-Wl,--high-entropy-va",
+                               "-Wl,--nxcompat"]
+          elif _hsys.platform == "darwin":
+              _toolchain = "clang"
+              _extra_cc = ["-fPIE", "-fstack-protector-strong",
+                           "-mmacosx-version-min=10.15"]
+              _extra_ld = ["-pie", "-Wl,-dead_strip"]
+          else:
+              _toolchain = "gcc"
+              # -fPIC, NOT -fPIE (measured 2026-11-20, ubuntu runner). The compile flag
+              # used to be -fPIE, which emits R_X86_64_PC32 relocations that a SHARED
+              # OBJECT cannot use:
+              #
+              #   relocation R_X86_64_PC32 against undefined symbol `_Py_NoneStruct'
+              #   can not be used when making a shared object; recompile with -fPIC
+              #
+              # -fPIE is for executables. This is the same correction the LOCAL build
+              # already carries (see the -fPIC note in build_local_cython); the farm
+              # driver never received it, which is why only the Linux job failed.
+              _extra_cc = ["-fPIC", "-fstack-protector-strong"]
+              # BIND-NOW IS NOT PASSED HERE (measured 2026-11-20). This used to include
+              # -Wl,-z,now, which setuptools' own -Wl,-Bsymbolic-functions turns into a
+              # hard link failure:
+              #
+              #   /usr/bin/ld: payload.o: warning: relocation against
+              #   `PyExc_SystemError' in read-only section `.text'
+              #   /usr/bin/ld: final link failed: bad value
+              #
+              # The LOCAL build hit this exact combination and removed it (see the
+              # "NO SECOND COMPILE" note in build_local_cython: setuptools adds
+              # -Bsymbolic-functions, and with -z now that relocated a PyExc_* symbol
+              # into .text and killed the link, silently degrading every native build to
+              # the bytecode fallback). The farm driver kept the flag, so every farm
+              # build failed at the compile step and the controller shipped a
+              # single-OS artefact -- found by running the farm from current HEAD and
+              # reading the failed run's log, not by assuming the two paths agreed.
+              #
+              # RELRO on the other hand is preserved: partial RELRO is the default for
+              # shared objects, and it does not interact with -Bsymbolic-functions.
+              # NO -pie ON A SHARED OBJECT (measured 2026-11-20, ubuntu runner).
+              # The link line used to end with `-pie`, and with `-shared` already
+              # present gcc treated the object as an executable-style PIE. The result
+              # was a .so that did NOT resolve interpreter symbols:
+              #
+              #   undefined reference to `PyException_SetTraceback'
+              #   undefined reference to `PyException_GetTraceback'
+              #
+              # PIE is an EXECUTABLE property; -fPIE belongs in the compile flags (where
+              # it still is) and -pie does not belong on a -shared link at all. RELRO and
+              # NX stay, since both are meaningful for shared objects.
+              _extra_ld = ["-Wl,-z,relro", "-Wl,-z,noexecstack"]
+          from setuptools import setup
+          # 3b. THE LINKER FLAG COMES FROM CPYTHON, NOT FROM US (measured 2026-11-20).
+          #
+          # The setuptools build fails on this payload with
+          #
+          #   /usr/bin/ld: payload.o: warning: relocation against `PyExc_SystemError'
+          #   in read-only section `.text'
+          #   /usr/bin/ld: final link failed: bad value
+          #
+          # Root cause found by reading sysconfig on the runner, not by guessing:
+          # CPython's own LDSHARED already carries -Wl,-Bsymbolic-functions
+          #
+          #   LDSHARED = 'x86_64-linux-gnu-gcc -shared -Wl,-O1
+          #               -Wl,-Bsymbolic-functions -Wl,-z,relro ...'
+          #
+          # and setuptools links extensions with that variable. -Bsymbolic-functions
+          # binds the interpreter's data symbols locally, so a relocation against
+          # PyExc_SystemError can no longer be resolved once the section is read-only --
+          # hence "bad value". Removing -z now from OUR flags changed nothing because the
+          # offending flag was never ours.
+          #
+          # The LOCAL build sidesteps this by compiling directly (see "NO SECOND
+          # COMPILE" in build_local_cython). For the farm the equivalent, without
+          # bypassing setuptools, is to hand it a sanitised LDSHARED: same compiler,
+          # same -shared, no -Bsymbolic-functions.
+          #
+          # SETTING os.environ IS NOT ENOUGH (measured 2026-11-20, on the runner).
+          # sysconfig reads _CONFIG_VARS once at import and caches it, so an environment
+          # change after import is invisible to distutils -- the first attempt at this
+          # fix wrote os.environ["LDSHARED"] and the farm failed with exactly the same
+          # undefined-reference errors. The cached dict has to be mutated in place, and
+          # BOTH sysconfig and distutils' own copy (they are the same object on CPython,
+          # but _sysconfigdata names differ across versions) are updated defensively.
+          try:
+              import sysconfig as _scfg
+              import os as _oscfg
+              _ldshared = _scfg.get_config_var("LDSHARED") or ""
+              if "-Bsymbolic-functions" in _ldshared:
+                  _clean = _ldshared.replace("-Wl,-Bsymbolic-functions", "")
+                  _clean = " ".join(_clean.split())
+                  # -shared MUST SURVIVE (measured 2026-11-20 on the ubuntu runner).
+                  # Stripping the flag left a line that distutils used to LINK AN
+                  # EXECUTABLE -- the job failed with "undefined reference to `main'"
+                  # and "_Py_NoneStruct", which is what you get when a Python extension
+                  # is linked without -shared. Guard it explicitly rather than trusting
+                  # the string edit, because each runner's LDSHARED is laid out
+                  # differently.
+                  if "-shared" not in _clean:
+                      _parts = _clean.split()
+                      _parts.insert(1, "-shared")
+                      _clean = " ".join(_parts)
+                  # 1. mutate the cache sysconfig actually consults
+                  try:
+                      _scfg._CONFIG_VARS["LDSHARED"] = _clean
+                  except Exception:
+                      pass
+                  # 2. and the distutils-side copy, if a distinct object exists
+                  try:
+                      import distutils.sysconfig as _dscfg
+                      _dscfg.get_config_vars()["LDSHARED"] = _clean
+                  except Exception:
+                      pass
+                  # 3. env too, for any subprocess that re-reads it
+                  _oscfg.environ["LDSHARED"] = _clean
+                  print("LDSHARED sanitised (cache + env):", _clean[:120])
+              else:
+                  print("LDSHARED carries no -Bsymbolic-functions: nothing to sanitise")
+          except Exception as _ldscfg_exc:
+              print("LDSHARED sanitisation skipped:", str(_ldscfg_exc)[:120])
+          
+          setup(
+              name='payload',
+              ext_modules=[Extension("payload", ["payload.c"] + _extra_sources,
+                                     extra_compile_args=_extra_cc,
+                                     extra_link_args=_extra_ld)],
+              script_args=['build_ext', '--inplace']
+          )
+          # 3c. RUNTIME SMOKE TEST ON THE PRODUCING RUNNER (review register, P0-5 and
+          # P1-7). A blob that compiles but cannot LOAD on the OS it was built for is
+          # exactly the silent-fallback class this project keeps finding: the loader
+          # would decline it and run bytecode, and the only symptom was a warn line.
+          # The macos job is the one this matters most for -- before this step NOTHING
+          # ever executed the darwin blob, so "the farm produces a .dylib" carried no
+          # evidence that the .dylib RUNS on macOS.
+          #
+          # The blob is imported under the name its PyInit export declares ("payload")
+          # via spec_from_file_location, which dlopens it and runs the module init on
+          # THIS runner's OS and interpreter. The result goes into the attestation, so
+          # one controller download answers "did all three blobs build AND load AND
+          # execute their module init on their own platforms" for the SAME revision.
+          _smoke = dict()
+          try:
+              import importlib.util as _il_spec
+              _smoke_blob = None
+              for _n in sorted(_os.listdir(".")):
+                  if _n.startswith("payload") and _n.endswith((".so", ".pyd", ".dylib")):
+                      _smoke_blob = _n
+                      break
+              if _smoke_blob:
+                  _smoke_t0 = _time.time()
+                  try:
+                      _smoke_spec = _il_spec.spec_from_file_location(
+                          "payload", _os.path.abspath(_smoke_blob))
+                      _smoke_mod = _il_spec.module_from_spec(_smoke_spec)
+                      _smoke_spec.loader.exec_module(_smoke_mod)
+                      _smoke["loaded"] = True
+                      _smoke["blob"] = _smoke_blob
+                      _smoke["seconds"] = round(_time.time() - _smoke_t0, 2)
+                      print("runtime smoke test:", _smoke_blob, "loads on",
+                            _platform.system(), "(%.2fs)" % _smoke["seconds"])
+                  except Exception as _smoke_exc:
+                      _smoke["loaded"] = False
+                      _smoke["blob"] = _smoke_blob
+                      _smoke["error"] = "%s: %s" % (type(_smoke_exc).__name__,
+                                                    str(_smoke_exc)[:200])
+                      print("runtime smoke test FAILED for", _smoke_blob, "->",
+                            _smoke["error"])
+              else:
+                  _smoke["loaded"] = False
+                  _smoke["error"] = "no blob produced; nothing to smoke-test"
+                  print("runtime smoke test skipped: no blob")
+          except Exception as _smoke_outer:
+              _smoke["loaded"] = False
+              _smoke["error"] = str(_smoke_outer)[:200]
+          # 3d. CET ISOLATION PROBE (windows only; review register P1). Compiles the
+          # uploaded cfg_msvc_probe.c with the SAME compiler and the SAME hardening
+          # flags the extension uses, then parses the probe's DllCharacteristics. This
+          # answers, on the runner itself, whether MSVC link.exe honors /CETCOMPAT for
+          # this toolchain and link style -- the farm .pyd measured GUARD_CF set and
+          # CET_COMPAT absent, and the difference between "the flag cannot work" and
+          # "the flag needs a different invocation" is exactly what this probe pins
+          # down. Non-Windows runners record the probe as not-applicable.
+          _cet_probe = dict()
+          try:
+              if _hsys.platform.startswith("win") and _toolchain == "msvc"             and _os.path.isfile("cfg_msvc_probe.c"):
+                  import subprocess as _sp_probe
+                  _probe_obj = "cfg_msvc_probe.obj"
+                  _probe_exe = "cfg_msvc_probe.exe"
+                  # LOCATE THE VC TOOLS (measured run 44868235168: `cl` is NOT on the
+                  # step's PATH -- setuptools finds MSVC through vswhere and builds
+                  # without activating a Developer prompt, so a bare subprocess call
+                  # dies with WinError 2). The same machinery setuptools used for the
+                  # extension build hands back the environment (PATH/INCLUDE/LIB) that
+                  # reaches cl.exe and link.exe; borrow it instead of re-implementing
+                  # the discovery.
+                  _probe_env = dict(_os.environ)
+                  try:
+                      # THREE ROUTES, OLDEST-FIRST FALLBACK (measured run
+                      # 44868599858: the runner's setuptools predates
+                      # setuptools._distutils.compilers, and cl is not on the ambient
+                      # PATH). 1) the modern shim module; 2) the legacy
+                      # distutils._msvccompiler shim (present in every setuptools with
+                      # the distutils hack); 3) vswhere.exe directly, which is how
+                      # setuptools itself finds the installation and needs no shim.
+                      _vc_env = None
+                      try:
+                          from setuptools._distutils.compilers.C.msvc import (
+                              _get_vc_env as _probe_vc)
+                          _vc_env = _probe_vc("x86_amd64")
+                      except Exception:
+                          pass
+                      if not _vc_env:
+                          try:
+                              import distutils._msvccompiler as _pvc2
+                              _vc_env = _pvc2._get_vc_env("x86_amd64")
+                          except Exception:
+                              pass
+                      if not _vc_env:
+                          # NO BACKSLASH LITERALS HERE (measured run 44868914170: the
+                          # template is an f-string, so a backslash-vee sequence inside
+                          # 'Installer' + 'vswhere' was consumed as a VERTICAL TAB
+                          # escape before the raw-string prefix ever applied -- the
+                          # rendered YAML carried a 0x0B and GitHub rejected the
+                          # workflow). os.path.join from expandvars parts keeps every
+                          # separator an os.sep the runner expands.
+                          _vs_installer = _os.path.join(
+                              _os.path.expandvars("%ProgramFiles(x86)%"),
+                              "Microsoft Visual Studio", "Installer")
+                          _vsw = _os.path.join(_vs_installer, "vswhere.exe")
+                          if _os.path.isfile(_vsw):
+                              _vs_r = _sp_probe.run(
+                                  [_vsw, "-latest", "-products", "*",
+                                   "-requires", "Microsoft.VisualStudio.Component."
+                                   "VC.Tools.x86.x64",
+                                   "-property", "installationPath"],
+                                  capture_output=True, text=True, timeout=60)
+                              _vs_root = (_vs_r.stdout or "").strip().splitlines()
+                              if _vs_root:
+                                  import glob as _glob
+                                  _host = _glob.glob(_os.path.join(
+                                      _vs_root[0], "VC", "Tools", "MSVC", "*",
+                                      "bin", "HostX64", "x64"))
+                                  if _host:
+                                      _probe_env["PATH"] = _probe_env.get(
+                                          "PATH", "") + _os.pathsep + _host[0]
+                                      _vc_env = dict(PATH=_host[0])
+                      if _vc_env:
+                          for _k in ("path", "include", "lib"):
+                              if _vc_env.get(_k):
+                                  _probe_env[_k.upper()] = _vc_env[_k]
+                          # PRINT THE ROUTE OUTCOME (measured run 44869941226: the
+                          # discovery "succeeded" without actually adding cl to PATH
+                          # and the failure surfaced only as WinError 2, with no
+                          # evidence of WHICH route ran).
+                          print("CET probe: a vc-env route returned; PATH entries:",
+                                len(_probe_env.get("PATH", "").split(";")))
+                      else:
+                          print("CET probe: all three vc-env routes failed; "
+                                "attempting the ambient PATH anyway")
+                      # Resolve cl.exe through the EXACT environment the subprocess
+                      # will get, and print the verdict before the call.
+                      import shutil as _sh_probe
+                      _cl_resolved = _sh_probe.which("cl.exe",
+                                                     path=_probe_env.get("PATH", ""))
+                      print("CET probe: cl.exe resolved to",
+                            _cl_resolved or "NOTHING")
+                      # CALL BY ABSOLUTE PATH (measured run 44870436990: which() FOUND
+                      # cl.exe through the probe env, yet subprocess still died with
+                      # WinError 2 -- Windows resolves a bare "cl" against the PARENT's
+                      # search imagery, not the child env dict. The resolved absolute
+                      # path needs no search at all. link.exe is resolved the same way
+                      # because it lives in the same directory.)
+                      _link_resolved = _sh_probe.which("link.exe",
+                                                       path=_probe_env.get("PATH", ""))
+                      if not _cl_resolved or not _link_resolved:
+                          _cet_probe = dict(built=False,
+                                            error="cl/link not resolvable through the "
+                                                  "vc-env PATH (cl=%s link=%s)"
+                                                  % (_cl_resolved, _link_resolved))
+                          print("CET probe DID NOT RUN:", _cet_probe["error"])
+                      else:
+                          _r1 = _sp_probe.run([_cl_resolved, "/guard:cf", "/O2", "/c",
+                                               "cfg_msvc_probe.c"],
+                                              capture_output=True, text=True,
+                                              timeout=120, env=_probe_env)
+                          if _r1.returncode != 0 or not _os.path.isfile(_probe_obj):
+                              _cet_probe = dict(built=False,
+                                                error="compile failed: " +
+                                                      (_r1.stderr or "")[-160:])
+                              print("CET probe DID NOT COMPILE:",
+                                    _cet_probe["error"])
+                          else:
+                              _r2 = _sp_probe.run(
+                                  [_link_resolved, "/GUARD:CF", "/CETCOMPAT",
+                                   "/DYNAMICBASE", "/NXCOMPAT", "/HIGHENTROPYVA",
+                                   # ENTRY + SUBSYSTEM ARE REQUIRED (measured run
+                                   # 44871473330: LNK1561 "entry point must be
+                                   # defined" -- the probe defines mainCRTStartup
+                                   # itself and links WITHOUT the CRT, which is the
+                                   # fixture's documented invocation).
+                                   "/ENTRY:mainCRTStartup", "/SUBSYSTEM:CONSOLE",
+                                   "/OUT:" + _probe_exe, _probe_obj],
+                                  capture_output=True, text=True, timeout=120,
+                                  env=_probe_env)
+                              if _r2.returncode == 0 and _os.path.isfile(_probe_exe):
+                                  import native_harden as _nh_probe
+                                  _probe_rep = _nh_probe.verify_pe_bytes(
+                                      open(_probe_exe, "rb").read())
+                                  # dict(), NOT a brace literal: this driver is embedded
+                                  # in an f-string and a brace pair is a format
+                                  # specifier (the third time this trap fired here).
+                                  #
+                                  # CET FIELD CORRECTED (second pass, 2026-11-21): the
+                                  # cet_compat below is read from the DEBUG DIRECTORY's
+                                  # type-20 extended record (where CET actually lives),
+                                  # NOT from optional-header 0x8000 (Terminal-Server-
+                                  # Aware) as the first version of this probe did. The
+                                  # process shadow-stack policy is recorded beside it,
+                                  # because module compatibility and the process policy
+                                  # are related but distinct controls.
+                                  _cet_probe = dict(
+                                      built=True,
+                                      dll_characteristics=_probe_rep.get(
+                                          "dll_characteristics"),
+                                      cet_compat=_probe_rep.get("cet_compat"),
+                                      ex_dllcharacteristics=_probe_rep.get(
+                                          "ex_dllcharacteristics"),
+                                      dll_guard_cf=_probe_rep.get("dll_guard_cf"),
+                                      cfg_guard_flags=_probe_rep.get("cfg_guard_flags"))
+                                  print("CET probe exe: DllCharacteristics=%s "
+                                        "ex_chars=%s cet_compat=%s"
+                                        % (_cet_probe["dll_characteristics"],
+                                           _cet_probe["ex_dllcharacteristics"],
+                                           _cet_probe["cet_compat"]))
+                              else:
+                                  # BOTH streams printed (measured run 44870998120:
+                                  # link.exe writes its errors to STDOUT, so a
+                                  # stderr-only tail printed as empty and the failure
+                                  # was undiagnosable from the log).
+                                  _cet_probe = dict(built=False,
+                                                    error="link failed: stdout=" +
+                                                          (_r2.stdout or "")[-260:] +
+                                                          " stderr=" +
+                                                          (_r2.stderr or "")[-160:])
+                                  print("CET probe DID NOT LINK:",
+                                        _cet_probe["error"])
+                              # DLL VARIANT FROM THE SAME OBJECT (measured run
+                              # 44871940968: the EXE probe carried CET_COMPAT 0x8000
+                              # while the farm .pyd measured 0x4160 without it. If the
+                              # same object linked as a DLL also lacks the bit, the
+                              # conclusion is that MSVC applies /CETCOMPAT to EXE
+                              # targets only and CET policy for a .pyd is decided by
+                              # the LOADING PROCESS, not the DLL's own header.)
+                              _probe_dll = "cfg_msvc_probe_dll.dll"
+                              _r3 = _sp_probe.run(
+                                  [_link_resolved, "/GUARD:CF", "/CETCOMPAT",
+                                   "/DYNAMICBASE", "/NXCOMPAT", "/HIGHENTROPYVA",
+                                   "/DLL", "/NOENTRY", "/OUT:" + _probe_dll,
+                                   _probe_obj],
+                                  capture_output=True, text=True, timeout=120,
+                                  env=_probe_env)
+                              if _r3.returncode == 0 and _os.path.isfile(_probe_dll):
+                                  import native_harden as _nh_probe
+                                  _dll_rep = _nh_probe.verify_pe_bytes(
+                                      open(_probe_dll, "rb").read())
+                                  _cet_probe["dll_variant_cet_compat"] =                             _dll_rep.get("cet_compat")
+                                  _cet_probe["dll_variant_dll_chars"] =                             _dll_rep.get("dll_characteristics")
+                                  print("CET probe DLL variant: DllCharacteristics=%s "
+                                        "cet_compat=%s"
+                                        % (_cet_probe["dll_variant_dll_chars"],
+                                           _cet_probe["dll_variant_cet_compat"]))
+                              else:
+                                  _cet_probe["dll_variant_error"] =                             (_r3.stdout or _r3.stderr or "")[-160:]
+                                  print("CET probe DLL variant did not link:",
+                                        _cet_probe["dll_variant_error"])
+                  except Exception as _vc_exc:
+                      print("CET probe: vc-env discovery failed ("
+                            + str(_vc_exc)[:120] + "); trying the ambient PATH")
+                  # PROCESS SHADOW-STACK POLICY (review register, item 5): module
+                  # compatibility and the process policy are related but DISTINCT — a
+                  # CET-compatible module does not demonstrate that the host process
+                  # enabled the mitigation. Query THIS process's user shadow-stack
+                  # policy (GetProcessMitigationPolicy,
+                  # PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY) and record it beside
+                  # the module verdict, so the attestation answers both halves: "is the
+                  # module marked" AND "is the process policy on".
+                  if _hsys.platform.startswith("win"):
+                      try:
+                          import ctypes as _ct
+                          _k32 = _ct.windll.kernel32
+                          _cur = _k32.GetCurrentProcess()
+                          _pol = _ct.c_ulonglong(0)
+                          # PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY = 17
+                          _ok = _k32.GetProcessMitigationPolicy(
+                              _ct.c_void_p(_cur), 17,
+                              _ct.byref(_pol), _ct.sizeof(_pol))
+                          _cet_probe["shadow_stack_policy_queried"] = bool(_ok)
+                          if _ok:
+                              _cet_probe["shadow_stack_policy_raw"] = int(_pol.value)
+                              # USER_SHADOW_STACK_POLICY bits: 0x1 EnableUserShadowStack,
+                              # 0x2 AuditUserShadowStack, 0x4 strict-mode enable,
+                              # 0x8 strict-mode audit.
+                              _cet_probe["shadow_stack_enabled"] = bool(_pol.value & 0x1)
+                              _cet_probe["shadow_stack_strict"] = bool(
+                                  _pol.value & 0x4)
+                              print("CET probe process policy: raw=%#x enabled=%s "
+                                    "strict=%s" % (_pol.value,
+                                                   _cet_probe["shadow_stack_enabled"],
+                                                   _cet_probe["shadow_stack_strict"]))
+                          else:
+                              _cet_probe["shadow_stack_policy_error"] = (
+                                  "GetProcessMitigationPolicy returned false, "
+                                  "GetLastError=%d" % (_k32.GetLastError(),))
+                              print("CET probe process policy: query failed")
+                      except Exception as _ssp_exc:
+                          _cet_probe["shadow_stack_policy_error"] = str(_ssp_exc)[:160]
+                          print("CET probe process policy: ERROR",
+                                _cet_probe["shadow_stack_policy_error"])
+              else:
+                  _cet_probe = dict(built=False,
+                                    error="not applicable on this runner/toolchain")
+                  print("CET probe skipped:", _cet_probe["error"])
+          except Exception as _cet_exc:
+              _cet_probe = dict(built=False, error=str(_cet_exc)[:200])
+              print("CET probe ERROR:", _cet_probe["error"])
+          # 4. RUNNER SELF-ATTESTATION (review item 7.9, farm-runner integrity).
+          # A compromised runner can bypass every protection implemented in the
+          # compiler, so the runner states what it used: OS/Python/Cython, the toolchain
+          # version strings, the hash of the payload it was GIVEN, the hash of the C it
+          # transformed, the transform seeds, and the hash of every blob it produced.
+          # The controller verifies this on download (obfuscator.runner_attest.verify)
+          # against the digest it recorded before upload.
+          #
+          # Built with json.dumps over collected values rather than a dict literal: this
+          # driver is embedded in an f-string, where literal braces are format specifiers
+          # and a nested dict silently corrupts the template.
+          def _tool_version(_argv):
+              try:
+                  import subprocess as _sp
+                  _r = _sp.run(_argv, capture_output=True, text=True, timeout=30)
+                  _lines = (_r.stdout or "").strip().splitlines()
+                  return _lines[0][:200] if _lines else ""
+              except Exception:
+                  return ""
+          try:
+              import Cython as _Cy
+              _cython_v = str(getattr(_Cy, "__version__", ""))
+          except Exception:
+              _cython_v = ""
+          _artifact_pairs = list()
+          for _name in sorted(_os.listdir(".")):
+              if _name.startswith("payload") and _name.endswith((".so", ".pyd", ".dylib")):
+                  _artifact_pairs.append((_name, hashlib.sha256(open(_name, "rb").read()).hexdigest()))
+          _runner_pairs = [
+              ("os", _platform.system()),
+              ("release", _platform.release()),
+              ("machine", _platform.machine()),
+              ("python", _hsys.version.split()[0]),
+              ("cython", _cython_v),
+              ("cc", _tool_version(["cc", "--version"])),
+              ("gcc", _tool_version(["gcc", "--version"])),
+              ("clang", _tool_version(["clang", "--version"])),
+          ]
+          _seed_pairs = [
+              ("reproducible", _repro_seed.hex()),
+              ("diversified", _divers_seed.hex()),
+              ("mode", "reproducible" if _os.environ.get("NIXON_REPRODUCIBLE") else "diversified"),
+          ]
+          # 5. PLATFORM HARDENING VERIFICATION (review s3: verify, don't assume).
+          # Parse the object we just produced and record what its header ACTUALLY says.
+          # A toolchain that silently ignored /DYNAMICBASE or -pie shows up as
+          # applied:false, which is the only honest way to report it.
+          # No dict literals here: this driver is embedded in an f-string, where literal
+          # braces are format specifiers. Three separate attempts to add this step failed
+          # on exactly that, so the values are built with tuples and a helper.
+          _hardening = None
+          _hard_verdict = None
+          try:
+              import native_harden as _nh
+              _blob = None
+              for _n in sorted(_os.listdir(".")):
+                  if _n.startswith("payload") and _n.endswith((".so", ".pyd", ".dylib")):
+                      _blob = _n
+                      break
+              if _blob:
+                  # AUTHENTICODE (s3). Signing is gated on an operator-supplied
+                  # certificate, read from the environment -- never embedded. With a
+                  # certificate the PE gains a real WIN_CERTIFICATE and
+                  # verify_pe_bytes reports authenticode: True; without one the artefact
+                  # is reported unsigned rather than pretending.
+                  try:
+                      import authenticode as _nac
+                      _creds = _nac.credentials_from_env()
+                      if _creds:
+                          _before = open(_blob, "rb").read()
+                          if _before[:2] == bytes((0x4d, 0x5a)):
+                              _after = _nac.sign_pe(
+                                  _before, _creds["cert"], _creds["key"],
+                                  _creds.get("password"))
+                              with open(_blob, "wb") as _sf:
+                                  _sf.write(_after)
+                              print("authenticode: signed", _blob,
+                                    "(%d -> %d bytes)" % (len(_before), len(_after)))
+                          else:
+                              print("authenticode: skipped (not a PE)")
+                      else:
+                          print("authenticode: no certificate in the environment "
+                                "(NIXON_AUTHENTICODE_CERT / _KEY); artefact is unsigned")
+                  except Exception as _ac_exc:
+                      print("authenticode: FAILED:", str(_ac_exc)[:200])
+                      raise
+                  _raw = open(_blob, "rb").read()
+                  if _raw[:4] == bytes((0x7f, 0x45, 0x4c, 0x46)):      # ELF
+                      _rep = _nh.elf_note()
+                  elif _raw[:2] == bytes((0x4d, 0x5a)):                 # MZ
+                      _rep = _nh.verify_pe_bytes(_raw)
+                  elif _raw[:4] in (bytes((0xcf, 0xfa, 0xed, 0xfe)),
+                                    bytes((0xce, 0xfa, 0xed, 0xfe)),
+                                    bytes((0xca, 0xfe, 0xba, 0xbe))):   # Mach-O
+                      _rep = _nh.verify_macho_bytes(_raw)
+                  else:
+                      _rep = _nh.unknown_note()
+                  _hardening = _rep
+                  # The toolchain matters: GNU ld has no CFG, so demanding it from a
+                  # mingw build would fail every Windows build forever. check() records
+                  # that flag as `unavailable` instead, naming the gap rather than
+                  # hiding it.
+                  _hard_verdict = _nh.check(_rep, sys.platform, _toolchain)
+                  # HARD GATE ON THE CFG FUNCTION TABLE (2026-11-21). The verdict was
+                  # recorded and then ignored, which is how three farm runs shipped a
+                  # .pyd with CF_INSTRUMENTED and NO function table while every log line
+                  # said the hardening had been applied. Recording a shortfall is not
+                  # the same as refusing it: with NIXON_REQUIRE_CFG=1 the build now
+                  # FAILS with the numbers that explain why.
+                  #
+                  # The gate lives in native_harden.cfg_function_table_gate so the same
+                  # code the runner executes is unit-testable without MSVC; enforcement
+                  # is scoped to the msvc toolchain inside that function.
+                  if _os.environ.get("NIXON_REQUIRE_CFG") == "1" and _raw[:2] == bytes((0x4d, 0x5a)):
+                      _cfg_reason = _nh.cfg_function_table_gate(_rep, _toolchain)
+                      if _cfg_reason:
+                          raise SystemExit(_cfg_reason)
+                      if isinstance(_rep, dict) and _rep.get("cfg_function_table"):
+                          print("CFG function table present: GuardFlags=%s"
+                                % (_rep.get("cfg_guard_flags"),))
+          except Exception as _hx:
+              _hardening = "error: " + str(_hx)[:200]
+          _top = [
+              ("schema", "nx-runner-attestation/v1"),
+              ("runner", dict(_runner_pairs)),
+              ("toolchain", _toolchain),
+              ("payload_sha256", hashlib.sha256(_payload_bytes).hexdigest()),
+              ("c_sha256", hashlib.sha256(open("payload.c", "rb").read()).hexdigest()),
+              ("seed", dict(_seed_pairs)),
+              ("transforms", list(getattr(_res, "transforms_applied", []) or [])),
+              ("artifacts", dict(_artifact_pairs)),
+              ("hardening", _hardening),
+              ("hardening_verdict", _hard_verdict),
+              # RUNTIME SMOKE TEST (review register P0-5/P1-7): did the produced blob
+              # dlopen and run its module init ON THE OS THAT BUILT IT. One controller
+              # download now answers "built AND loads AND executes on its own platform"
+              # for all three runners at the same revision.
+              ("smoke_test", dict(_smoke)),
+              # CET ISOLATION PROBE (review register P1): the same cl.exe/link.exe
+              # building a minimal probe with the same hardening flags, parsed back --
+              # pins down whether /CETCOMPAT is honored by this toolchain and link
+              # style, instead of leaving the farm .pyd's missing CET_COMPAT guessed at.
+              ("cet_probe", dict(_cet_probe)),
+          ]
+          import json as _j
+          with open("runner-attestation.json", "w", encoding="utf-8") as _af:
+              _af.write(_j.dumps(dict(_top), indent=2, sort_keys=True))
+          print("runner attestation:", dict(_top)["payload_sha256"][:16],
+                "blobs:", len(_artifact_pairs))
+          EOF
+      - name: Install Dependencies
+        run: ${{ matrix.prep_cmd }}
+      - name: Compile Native Binary
+        # UTF-8 AT PROCESS START (measured 2026-11-20). --transforms +
+        # unicode_ids puts non-ASCII identifiers in the payload, and Cython's
+        # C emission used a latin-1 stream on the runners:
+        #
+        #   UnicodeEncodeError: 'latin-1' codec can't encode characters in
+        #   position 89052-89060: ordinal not in range(256)
+        #
+        # Setting os.environ INSIDE the driver was too late: Cython captures
+        # its output encoding when the interpreter starts. These must be set
+        # on the step, so the child python inherits them before importing
+        # anything. PYTHONUTF8=1 makes the whole interpreter assume UTF-8
+        # regardless of locale.
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          LC_ALL: C.UTF-8
+          LANG: C.UTF-8
+          # CFG FUNCTION TABLE IS REQUIRED, NOT PREFERRED (2026-11-21). The
+          # driver scopes this to the MSVC toolchain internally: mingw/ld has
+          # no CFG and keeps its recorded `partial`. On the windows job the
+          # linker is link.exe and /GUARD:CF now travels on extra_link_args;
+          # a .pyd whose GuardFlags lacks CF_FUNCTION_TABLE_PRESENT fails the
+          # job instead of shipping a weaker image under a green check.
+          NIXON_REQUIRE_CFG: "1"
+        run: ${{ matrix.build_cmd }}
+      - name: List Files (Debug)
+        run: ls -R || dir
+      - name: Rename Artifact (Standard)
+        shell: bash
+        run: |
+          find . -maxdepth 1 -name "payload*" -type f ! -name "*.py" ! -name "setup_remote.py" ! -name "*.c" -print0 | xargs -0 -I {} mv {} payload${{ matrix.suffix }}
+      - name: Bind Attestation To Standard Artifact
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os
+          std = "payload${{ matrix.suffix }}"
+          src = "runner-attestation.json"
+          out = "runner-attestation-" + std + ".json"
+          digest = hashlib.sha256(open(std, "rb").read()).hexdigest()
+          doc = json.load(open(src, encoding="utf-8"))
+          artifacts = dict()
+          artifacts[std] = digest
+          doc["artifacts"] = artifacts
+          fh = open(out, "w", encoding="utf-8")
+          json.dump(doc, fh, indent=2, sort_keys=True)
+          fh.close()
+          os.remove(src)
+          PY
+      - name: Upload Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # pinned immutable; original actions/upload-artifact@v4
+        with:
+          name: blob-payload${{ matrix.suffix }}
+          path: |
+            payload${{ matrix.suffix }}
+            runner-attestation-payload${{ matrix.suffix }}.json
+          retention-days: 1
